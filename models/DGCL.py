@@ -1,245 +1,296 @@
+import math
+
+import numpy as np
+import scipy.sparse as sp
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import scipy.sparse as sp
-import numpy as np
 
+import utility.utility_data.data_graph
 import utility.utility_function.losses as losses
 import utility.utility_function.tools as tools
 import utility.utility_train.trainer as trainer
-import utility.utility_data.data_graph
 
+
+class MonotonicGate(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        linear = nn.Linear(1, 1)
+        slope = linear.weight.detach().abs().clamp_min(1e-4)
+        self.raw_slope = nn.Parameter(torch.log(torch.expm1(slope)))
+        self.bias = nn.Parameter(linear.bias.detach().clone())
+
+    def forward(self, degree):
+        slope = F.softplus(self.raw_slope)
+        return torch.sigmoid(F.linear(degree, slope, self.bias))
 
 
 class DGCL(nn.Module):
+
     def __init__(self, config, dataset, device):
-        super(DGCL, self).__init__()
-        self.config = config
+        super().__init__()
         self.dataset = dataset
         self.device = device
+        self.num_users = dataset.num_users
+        self.num_items = dataset.num_items
 
-        self.embedding_size = int(self.config['embedding_size'])
-        self.n_layers = int(self.config['GCN_layer'])
-        self.K_scm = int(self.config['K_scm'])
-        self.K_psm = int(self.config['K_psm'])
-        self.lambda_prior = float(self.config['lambda_prior'])
-        self.eps_scm = float(self.config['eps_scm'])
-        self.eps_psm = float(self.config['eps_psm'])
-        self.lambda_cl = float(self.config['ssl_lambda'])
-        self.tau = float(self.config['temperature'])
-        self.reg_lambda = float(self.config['reg_lambda'])
-        
-        self.user_embedding = nn.Embedding(num_embeddings=self.dataset.num_users,
-                                           embedding_dim=self.embedding_size)
-        self.item_embedding = nn.Embedding(num_embeddings=self.dataset.num_items,
-                                           embedding_dim=self.embedding_size)
+        self.embedding_size = int(config['embedding_size'])
+        self.n_layers = int(config['GCN_layer'])
+        self.k_scm = int(config['K_scm'])
+        self.k_psm = int(config['K_psm'])
+        self.lambda_prior = float(config['lambda_prior'])
+        self.eps_scm = float(config['eps_scm'])
+        self.eps_psm = float(config['eps_psm'])
+        self.lambda_cl = float(config['ssl_lambda'])
+        self.tau = float(config['temperature'])
+        self.reg_lambda = float(config['reg_lambda'])
 
-        nn.init.xavier_uniform_(self.user_embedding.weight, gain=1)
-        nn.init.xavier_uniform_(self.item_embedding.weight, gain=1)
-        
-        self.Graph = utility.utility_data.data_graph.sparse_adjacency_matrix(self.dataset)
-        self.Graph = tools.convert_sp_mat_to_sp_tensor(self.Graph)
-        self.Graph = self.Graph.coalesce().to(self.device)
-        
-        self.interaction_matrix = self.dataset.user_item_net.astype(np.float32)
-        self.user_degree = self._get_degree(is_user=True)
-        self.item_degree = self._get_degree(is_user=False)
-        self.user_max_d = self.user_degree.max()
-        self.item_max_d = self.item_degree.max()
-        self.user_topk_idx, self.user_topk_w = self._precompute_similar(is_user=True)
-        self.item_topk_idx, self.item_topk_w = self._precompute_similar(is_user=False)
-        
-        self.user_noise_idx = self._precompute_interacted_topk(is_user=True)
-        self.item_noise_idx = self._precompute_interacted_topk(is_user=False)
+        self.user_embedding = nn.Embedding(self.num_users, self.embedding_size)
+        self.item_embedding = nn.Embedding(self.num_items, self.embedding_size)
+        nn.init.xavier_uniform_(self.user_embedding.weight)
+        nn.init.xavier_uniform_(self.item_embedding.weight)
 
-        # SCM
-        self.user_attn = nn.Linear(self.embedding_size, self.embedding_size)
-        self.item_attn = nn.Linear(self.embedding_size, self.embedding_size)
-        self.scm_gate = nn.Sequential(nn.Linear(1, 1), nn.Sigmoid())
+        graph = utility.utility_data.data_graph.sparse_adjacency_matrix(dataset)
+        self.graph = tools.convert_sp_mat_to_sp_tensor(graph).coalesce().to(device)
 
+        # The two fixed candidate sets are extracted once before training.
+        self.interactions = dataset.user_item_net.astype(np.float32)
+        self.user_degree = self._degree(is_user=True)
+        self.item_degree = self._degree(is_user=False)
+        self.user_max_degree = self.user_degree.max()
+        self.item_max_degree = self.item_degree.max()
 
-        # PSM
-        self.psm_q = nn.Linear(self.embedding_size, self.embedding_size)
-        self.psm_k = nn.Linear(self.embedding_size, self.embedding_size)
-        self.psm_gate = nn.Sequential(nn.Linear(1, 1), nn.Sigmoid())
+        self.user_scm_idx, self.user_scm_prior = self._scm_candidates(is_user=True)
+        self.item_scm_idx, self.item_scm_prior = self._scm_candidates(is_user=False)
+        self.user_psm_idx = self._psm_candidates(is_user=True)
+        self.item_psm_idx = self._psm_candidates(is_user=False)
 
-        self.activation = nn.Sigmoid()
-        
-        
-    
-    def _get_degree(self, is_user):
-        if is_user:
-            return torch.FloatTensor(np.array(self.interaction_matrix.sum(axis=1)).flatten()).to(self.device)
-        else:
-            return torch.FloatTensor(np.array(self.interaction_matrix.sum(axis=0)).flatten()).to(self.device)
-        
-    def _precompute_similar(self, is_user):
-        mat = self.interaction_matrix
-        co = mat.dot(mat.T) if is_user else mat.T.dot(mat)
-        d = np.array(co.sum(axis=1)).flatten()
-        d_inv = np.power(d + 1e-8, -0.5)
-        co = sp.diags(d_inv).dot(co).dot(sp.diags(d_inv))
-        co.setdiag(0)
-        co = co.tocsr()
-        n = self.dataset.num_users if is_user else self.dataset.num_items
-        idx = np.zeros((n, self.K_scm), dtype=np.int64)
-        w = np.zeros((n, self.K_scm), dtype=np.float32)
-        for i in range(n):
-            r = co[i]
-            if r.nnz == 0:
+        # SCM uses one shared projection for query and key on each node side.
+        self.user_scm_projection = nn.Linear(self.embedding_size, self.embedding_size)
+        self.item_scm_projection = nn.Linear(self.embedding_size, self.embedding_size)
+        self.scm_gate = MonotonicGate()
+
+        # PSM query/key projections are shared by the user and item sides.
+        self.psm_query = nn.Linear(self.embedding_size, self.embedding_size)
+        self.psm_key = nn.Linear(self.embedding_size, self.embedding_size)
+        self.psm_gate = MonotonicGate()
+
+    @staticmethod
+    def _normalize_degree(degree, max_degree):
+        """Logarithmic degree normalization in [0, 1]."""
+        denominator = torch.log1p(max_degree).clamp_min(1e-12)
+        return (torch.log1p(degree) / denominator).clamp(0.0, 1.0).unsqueeze(-1)
+
+    def _degree(self, is_user):
+        axis = 1 if is_user else 0
+        degree = np.asarray(self.interactions.sum(axis=axis)).reshape(-1)
+        return torch.as_tensor(degree, dtype=torch.float32, device=self.device)
+
+    def _scm_candidates(self, is_user):
+        """Precompute top-k homogeneous neighbors and structural priors."""
+        matrix = self.interactions
+        co_occurrence = matrix @ matrix.T if is_user else matrix.T @ matrix
+        degree = np.asarray(co_occurrence.sum(axis=1)).reshape(-1)
+        inv_sqrt_degree = np.power(degree + 1e-8, -0.5)
+        normalization = sp.diags(inv_sqrt_degree)
+        similarity = (normalization @ co_occurrence @ normalization).tocsr()
+        similarity.setdiag(0)
+
+        node_count = self.num_users if is_user else self.num_items
+        indices = np.zeros((node_count, self.k_scm), dtype=np.int64)
+        priors = np.zeros((node_count, self.k_scm), dtype=np.float32)
+
+        for node in range(node_count):
+            row = similarity.getrow(node)
+            if row.nnz == 0:
                 continue
-            ids, vs = r.indices, r.data
-            topk = np.argsort(vs)[::-1][:self.K_scm]
-            idx[i, :len(topk)] = ids[topk]
-            w[i, :len(topk)] = vs[topk]
-        return torch.LongTensor(idx).to(self.device), torch.FloatTensor(w).to(self.device)
-    
-    def _precompute_interacted_topk(self, is_user):
-        mat = self.interaction_matrix if is_user else self.interaction_matrix.T
-        target_degree = self.item_degree.cpu().numpy() if is_user else self.user_degree.cpu().numpy()
-        
-        n = mat.shape[0]
-        idx = np.zeros((n, self.K_psm), dtype=np.int64)
-        
-        for i in range(n):
-            r = mat.getrow(i)
-            if r.nnz == 0:
+            order = np.argsort(row.data)[::-1][:self.k_scm]
+            size = len(order)
+            indices[node, :size] = row.indices[order]
+            priors[node, :size] = row.data[order]
+
+        return (
+            torch.as_tensor(indices, dtype=torch.long, device=self.device),
+            torch.as_tensor(priors, dtype=torch.float32, device=self.device),
+        )
+
+    def _psm_candidates(self, is_user):
+        """Precompute the highest-degree interacted heterogeneous neighbors."""
+        matrix = self.interactions if is_user else self.interactions.T
+        neighbor_degree = self.item_degree if is_user else self.user_degree
+        neighbor_degree = neighbor_degree.detach().cpu().numpy()
+        indices = np.zeros((matrix.shape[0], self.k_psm), dtype=np.int64)
+
+        for node in range(matrix.shape[0]):
+            interacted = matrix.getrow(node).indices
+            if interacted.size == 0:
                 continue
-            interacted_ids = r.indices
-            
-            degrees = target_degree[interacted_ids]
-            topk_args = np.argsort(degrees)[::-1][:self.K_psm]
-            
-            topk_ids = interacted_ids[topk_args]
-            idx[i, :len(topk_ids)] = topk_ids
-            
-        return torch.LongTensor(idx).to(self.device)
-    
-    def scm_enhance(self, u_agg, i_agg):
-    
-        def enhance(agg_emb, attn, topk_idx, topk_w, deg, max_d):
-            sim_emb = agg_emb[topk_idx]
-            q = attn(agg_emb)
-            k = attn(sim_emb)
-            score = (q.unsqueeze(1) * k).sum(-1) / np.sqrt(self.embedding_size)
-            score += self.lambda_prior * topk_w
-            weight = F.softmax(score, dim=-1)
-            sim_agg = (weight.unsqueeze(-1) * sim_emb).sum(1)
-            
-            norm_d = (deg / max_d).unsqueeze(-1)
-            gate = self.scm_gate(1 - norm_d)
-            
-            delta = gate * self.eps_scm * F.normalize(sim_agg, p=2, dim=-1)
-            enhanced = agg_emb + delta
-            
-            return enhanced
+            order = np.argsort(neighbor_degree[interacted])[::-1][:self.k_psm]
+            selected = interacted[order]
+            indices[node, :len(selected)] = selected
 
-        u_enh = enhance(u_agg, self.user_attn, self.user_topk_idx, self.user_topk_w, self.user_degree, self.user_max_d)
-        i_enh = enhance(i_agg, self.item_attn, self.item_topk_idx, self.item_topk_w, self.item_degree, self.item_max_d)
-        return u_enh, i_enh
+        return torch.as_tensor(indices, dtype=torch.long, device=self.device)
 
-    def psm_enhance(self, u_agg, i_agg):
+    def _scm_enhance(self, user_embedding, item_embedding):
+        def enhance(embedding, projection, indices, prior, degree, max_degree):
+            neighbors = embedding[indices]
+            query = projection(embedding).unsqueeze(1)
+            key = projection(neighbors)
+            score = (query * key).sum(dim=-1) / math.sqrt(self.embedding_size)
+            attention = F.softmax(score + self.lambda_prior * prior, dim=-1)
+            collaborative_signal = (attention.unsqueeze(-1) * neighbors).sum(dim=1)
 
-        def enhance(agg, noise_idx, deg, max_d, heter_emb):
-            specific_neighbors = heter_emb[noise_idx]
-            q = self.psm_q(agg).unsqueeze(1)    # (N, 1, d)
-            k = self.psm_k(specific_neighbors)  # (N, K, d)
-            attn_score = (q * k).sum(-1) / np.sqrt(self.embedding_size)
-            noise_weight = torch.sigmoid(attn_score) # (N, K)
-            delta_raw = (noise_weight.unsqueeze(-1) * specific_neighbors).sum(1)
-            
-            norm_d = (deg / max_d).unsqueeze(-1)
-            gate = self.psm_gate(norm_d)
-            
-            delta = gate * self.eps_psm * F.normalize(delta_raw, p=2, dim=-1)
-            enhanced = agg - delta
-            
-            return enhanced
+            normalized_degree = self._normalize_degree(degree, max_degree)
+            gate = self.scm_gate(1.0 - normalized_degree)
+            perturbation = gate * self.eps_scm * F.normalize(
+                collaborative_signal, p=2, dim=-1
+            )
+            return embedding + perturbation
 
-        u_enh = enhance(u_agg, self.user_noise_idx, self.user_degree, self.user_max_d, i_agg)
-        i_enh = enhance(i_agg, self.item_noise_idx, self.item_degree, self.item_max_d, u_agg)
-        return u_enh, i_enh
+        user_enhanced = enhance(
+            user_embedding,
+            self.user_scm_projection,
+            self.user_scm_idx,
+            self.user_scm_prior,
+            self.user_degree,
+            self.user_max_degree,
+        )
+        item_enhanced = enhance(
+            item_embedding,
+            self.item_scm_projection,
+            self.item_scm_idx,
+            self.item_scm_prior,
+            self.item_degree,
+            self.item_max_degree,
+        )
+        return user_enhanced, item_enhanced
 
-    def lightgcn_forward(self, branch_type='main'):
-        u_emb = self.user_embedding.weight
-        i_emb = self.item_embedding.weight
-        all_emb = torch.cat([u_emb, i_emb])
-        
-        layers = []
-        perturb_layer = 0  
+    def _psm_enhance(self, user_embedding, item_embedding):
+        def enhance(embedding, indices, degree, max_degree, neighbor_embedding):
+            neighbors = neighbor_embedding[indices]
+            query = self.psm_query(embedding).unsqueeze(1)
+            key = self.psm_key(neighbors)
+            score = (query * key).sum(dim=-1) / math.sqrt(self.embedding_size)
+            noise_weight = torch.sigmoid(score)
+            popularity_signal = (noise_weight.unsqueeze(-1) * neighbors).sum(dim=1)
 
-        for layer_idx in range(self.n_layers):
-            all_emb = torch.sparse.mm(self.Graph, all_emb)
-            
-            if layer_idx == perturb_layer:
-                u_agg, i_agg = torch.split(all_emb, [self.dataset.num_users, self.dataset.num_items])
-                if branch_type == 'scm':
-                    u_enh, i_enh = self.scm_enhance(u_agg, i_agg)
-                    all_emb = torch.cat([u_enh, i_enh])
-                elif branch_type == 'psm':
-                    u_enh, i_enh = self.psm_enhance(u_agg, i_agg)
-                    all_emb = torch.cat([u_enh, i_enh])
+            normalized_degree = self._normalize_degree(degree, max_degree)
+            gate = self.psm_gate(normalized_degree)
+            perturbation = gate * self.eps_psm * F.normalize(
+                popularity_signal, p=2, dim=-1
+            )
+            return embedding - perturbation
 
-            layers.append(all_emb)
+        user_enhanced = enhance(
+            user_embedding,
+            self.user_psm_idx,
+            self.user_degree,
+            self.user_max_degree,
+            item_embedding,
+        )
+        item_enhanced = enhance(
+            item_embedding,
+            self.item_psm_idx,
+            self.item_degree,
+            self.item_max_degree,
+            user_embedding,
+        )
+        return user_enhanced, item_enhanced
 
-        final = torch.stack(layers, dim=1).mean(dim=1)
-        u_final, i_final = torch.split(final, [self.dataset.num_users, self.dataset.num_items])
-        
-        return u_final, i_final
-    
+    def propagate(self, view='main'):
+        all_embedding = torch.cat(
+            (self.user_embedding.weight, self.item_embedding.weight), dim=0
+        )
+        layer_embeddings = []
+
+        for layer in range(self.n_layers):
+            all_embedding = torch.sparse.mm(self.graph, all_embedding)
+
+            if layer == 0 and view != 'main':
+                user_embedding, item_embedding = torch.split(
+                    all_embedding, (self.num_users, self.num_items), dim=0
+                )
+                if view == 'scm':
+                    user_embedding, item_embedding = self._scm_enhance(
+                        user_embedding, item_embedding
+                    )
+                elif view == 'psm':
+                    user_embedding, item_embedding = self._psm_enhance(
+                        user_embedding, item_embedding
+                    )
+                else:
+                    raise ValueError("view must be 'main', 'psm', or 'scm'")
+                all_embedding = torch.cat((user_embedding, item_embedding), dim=0)
+
+            layer_embeddings.append(all_embedding)
+
+        final_embedding = torch.stack(layer_embeddings, dim=1).mean(dim=1)
+        return torch.split(final_embedding, (self.num_users, self.num_items), dim=0)
+
+    @staticmethod
+    def _bpr(view, user, positive, negative):
+        user_embedding, item_embedding = view
+        return losses.get_bpr_loss(
+            user_embedding[user], item_embedding[positive], item_embedding[negative]
+        )
+
     def forward(self, user, positive, negative):
-        u_main, i_main = self.lightgcn_forward(branch_type='main')
-        u_scm, i_scm = self.lightgcn_forward(branch_type='scm')
-        u_psm, i_psm = self.lightgcn_forward(branch_type='psm')
+        user = user.long()
+        positive = positive.long()
+        negative = negative.long()
 
-        user_emb = u_main[user.long()]
-        pos_emb = i_main[positive.long()]
-        neg_emb = i_main[negative.long()]
+        main_view = self.propagate('main')
+        scm_view = self.propagate('scm')
+        psm_view = self.propagate('psm')
 
-        user_emb_psm = u_psm[user.long()]
-        pos_emb_psm = i_psm[positive.long()]
-        neg_emb_psm = i_psm[negative.long()]
+        main_bpr = self._bpr(main_view, user, positive, negative)
+        psm_bpr = self._bpr(psm_view, user, positive, negative)
+        scm_bpr = self._bpr(scm_view, user, positive, negative)
 
-        user_emb_scm = u_scm[user.long()]
-        pos_emb_scm = i_scm[positive.long()]
-        neg_emb_scm = i_scm[negative.long()]
+        regularization = self.reg_lambda * losses.get_reg_loss(
+            self.user_embedding(user),
+            self.item_embedding(positive),
+            self.item_embedding(negative),
+        )
 
-        loss_bpr_main = losses.get_bpr_loss(user_emb, pos_emb, neg_emb)
-        loss_bpr_psm = losses.get_bpr_loss(user_emb_psm, pos_emb_psm, neg_emb_psm)
-        loss_bpr_scm = losses.get_bpr_loss(user_emb_scm, pos_emb_scm, neg_emb_scm)
+        unique_users = torch.unique(user)
+        unique_items = torch.unique(positive)
+        user_cl = losses.get_InfoNCE_loss(
+            main_view[0][unique_users], scm_view[0][unique_users], self.tau
+        ) + losses.get_InfoNCE_loss(
+            main_view[0][unique_users], psm_view[0][unique_users], self.tau
+        )
+        item_cl = losses.get_InfoNCE_loss(
+            main_view[1][unique_items], scm_view[1][unique_items], self.tau
+        ) + losses.get_InfoNCE_loss(
+            main_view[1][unique_items], psm_view[1][unique_items], self.tau
+        )
+        contrastive = self.lambda_cl * (user_cl + item_cl)
 
-        ego_user_emb = self.user_embedding(user)
-        ego_pos_emb = self.item_embedding(positive)
-        ego_neg_emb = self.item_embedding(negative)
-        reg_loss = losses.get_reg_loss(ego_user_emb, ego_pos_emb, ego_neg_emb)
-        reg_loss = self.reg_lambda * reg_loss
-
-        user_index = torch.unique(user)
-        item_index = torch.unique(positive)
-
-        u_cl1 = losses.get_InfoNCE_loss(u_main[user_index], u_scm[user_index], self.tau)
-        u_cl2 = losses.get_InfoNCE_loss(u_main[user_index], u_psm[user_index], self.tau)
-        i_cl1 = losses.get_InfoNCE_loss(i_main[item_index], i_scm[item_index], self.tau)
-        i_cl2 = losses.get_InfoNCE_loss(i_main[item_index], i_psm[item_index], self.tau)
-        ssl_loss = self.lambda_cl * (u_cl1 + u_cl2 + i_cl1 + i_cl2)
-
-        loss_list = [loss_bpr_main, loss_bpr_psm, loss_bpr_scm, reg_loss, ssl_loss]
-        return loss_list
+        return [main_bpr, psm_bpr, scm_bpr, regularization, contrastive]
 
     def get_rating_for_test(self, user):
-        u_main, i_main = self.lightgcn_forward(branch_type='main')
-        user_embeddings = u_main[user.long()]
-        rating = self.activation(torch.matmul(user_embeddings, i_main.t()))
-        return rating
-    
-class Trainer():
+        user_embedding, item_embedding = self.propagate('main')
+        scores = user_embedding[user.long()] @ item_embedding.t()
+        return torch.sigmoid(scores)
+
+
+class Trainer:
     def __init__(self, args, config, dataset, device, logger):
         self.model = DGCL(config, dataset, device)
         self.args = args
-        self.device = device
         self.config = config
         self.dataset = dataset
+        self.device = device
         self.logger = logger
 
     def train(self):
-        trainer.universal_trainer(self.model, self.args, self.config, self.dataset, self.device, self.logger)
+        trainer.universal_trainer(
+            self.model,
+            self.args,
+            self.config,
+            self.dataset,
+            self.device,
+            self.logger,
+        )
